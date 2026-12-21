@@ -30,7 +30,20 @@ pub(crate) fn describe_transport_error(error: reqwest::Error) -> String {
 /// Bound an error response body to printable ASCII, cut at 500 characters,
 /// with URLs and bearer tokens removed.
 pub(crate) fn sanitize_error_body(body: &str) -> String {
-    let truncated: String = body.chars().take(MAX_BODY_CHARS).collect();
+    sanitize_error_body_with_secrets(body, &[])
+}
+
+/// Like [`sanitize_error_body`], additionally scrubbing any exact configured
+/// secrets echoed verbatim inside provider error prose.
+pub(crate) fn sanitize_error_body_with_secrets(body: &str, secrets: &[&str]) -> String {
+    let mut scrubbed = body.to_string();
+    for secret in secrets {
+        let trimmed = secret.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+            scrubbed = scrubbed.replace(trimmed, "[redacted]");
+        }
+    }
+    let truncated: String = scrubbed.chars().take(MAX_BODY_CHARS).collect();
     let printable = truncated.replace(|c: char| !c.is_ascii_graphic() && c != ' ', " ");
     let sanitized = redact_secrets(printable.trim());
     if sanitized.is_empty() {
@@ -47,12 +60,12 @@ fn redact_secrets(text: &str) -> String {
         [
             (pattern(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>()]+"#), "[url]"),
             (
-                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}\]]+"#),
+                pattern(r#"(?i)\b(bearer|basic)\s+[^\s"',;}\[\]]+"#),
                 "$1 [redacted]",
             ),
             (
                 pattern(
-                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&\]]+"#,
+                    r#"(?i)\b((?:api[_-]?key|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)[^\s"',;}&\[\]]+"#,
                 ),
                 "${1}[redacted]",
             ),
@@ -117,5 +130,16 @@ mod tests {
         );
         assert!(text.starts_with("error sending request: "), "{text}");
         assert!(text.to_lowercase().contains("connect"), "{text}");
+    }
+
+    #[test]
+    fn sanitize_error_body_with_secrets_scrubs_echoed_credentials_in_prose() {
+        let body = "Upstream rejected credential sk-live-9876543210 during validation";
+        let sanitized = sanitize_error_body_with_secrets(body, &["sk-live-9876543210"]);
+        assert!(
+            !sanitized.contains("sk-live-9876543210"),
+            "secret leaked in {sanitized}"
+        );
+        assert!(sanitized.contains("[redacted]"));
     }
 }
