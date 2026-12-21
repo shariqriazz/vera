@@ -43,6 +43,9 @@ pub struct DiscoveredFile {
     pub relative_path: String,
     /// File size in bytes.
     pub size: u64,
+    /// True when discovery already verified the file's metadata stamp matches
+    /// the stored fingerprint, so freshness classification can skip re-stating.
+    pub(crate) stamp_matched: bool,
 }
 
 /// Result of the file discovery process.
@@ -58,6 +61,10 @@ pub struct DiscoveryResult {
     pub large_skipped_paths: Vec<(String, u64)>,
     /// Number of files skipped due to read errors (permissions, etc.).
     pub error_skipped: usize,
+    /// Relative path prefixes (or `""` for root/unlocalized errors) where
+    /// traversal or read errors occurred, so incremental updates do not treat
+    /// unreadable subtrees as deletions.
+    pub(crate) error_prefixes: Vec<String>,
     /// Capability for descriptor-relative reads below the discovered root.
     pub(crate) root_dir: Arc<Dir>,
 }
@@ -347,16 +354,76 @@ pub fn discover_files_with_cancellation(
     config: &IndexingConfig,
     cancellation: &CancellationToken,
 ) -> Result<DiscoveryResult> {
-    discover_files_with_stamps(root, config, cancellation, None)
+    discover_files_with_fingerprints(root, config, cancellation, None)
 }
 
 /// Known text files with matching fingerprints need no binary-content read.
+#[cfg(test)]
 pub(crate) fn discover_files_with_stamps(
     root: &Path,
     config: &IndexingConfig,
     cancellation: &CancellationToken,
     known_stamps: Option<&HashMap<String, String>>,
 ) -> Result<DiscoveryResult> {
+    discover_files_with_stamp_lookup(root, config, cancellation, |rel_path| {
+        known_stamps.and_then(|stamps| stamps.get(rel_path).map(String::as_str))
+    })
+}
+
+/// Discover source files using stored metadata fingerprints directly, without
+/// cloning a separate `HashMap<String, String>`.
+pub(crate) fn discover_files_with_fingerprints(
+    root: &Path,
+    config: &IndexingConfig,
+    cancellation: &CancellationToken,
+    stored: Option<&HashMap<String, crate::storage::metadata::FileFingerprint>>,
+) -> Result<DiscoveryResult> {
+    discover_files_with_stamp_lookup(root, config, cancellation, |rel_path| {
+        // RST hashes include dependencies, so its own stat can never certify it.
+        if crate::indexing::ingest::detect_language_for_path(rel_path)
+            == crate::types::Language::Rst
+        {
+            return None;
+        }
+        stored
+            .and_then(|map| map.get(rel_path))
+            .and_then(|fp| fp.file_stamp.as_deref())
+    })
+}
+
+fn ignore_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path.as_path()),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            ignore_error_path(err)
+        }
+        ignore::Error::Loop { child, .. } => Some(child.as_path()),
+        _ => None,
+    }
+}
+
+fn relative_error_prefix(path: Option<&Path>, root: &Path) -> String {
+    let Some(path) = path else {
+        return String::new();
+    };
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let raw = rel.to_string_lossy();
+    #[cfg(windows)]
+    let text = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let text = raw;
+    text.trim_matches('/').to_string()
+}
+
+fn discover_files_with_stamp_lookup<'a, F>(
+    root: &Path,
+    config: &IndexingConfig,
+    cancellation: &CancellationToken,
+    known_stamp: F,
+) -> Result<DiscoveryResult>
+where
+    F: Fn(&str) -> Option<&'a str> + Sync,
+{
     cancellation.check()?;
     let root = root
         .canonicalize()
@@ -382,7 +449,7 @@ pub(crate) fn discover_files_with_stamps(
     let overrides = build_overrides(&root, config)?;
     walker.overrides(overrides);
 
-    let collected = Mutex::new((Vec::new(), 0usize));
+    let collected = Mutex::new((Vec::new(), 0usize, Vec::<String>::new()));
     walker.build_parallel().run(|| {
         Box::new(|entry| {
             if cancellation.is_cancelled() {
@@ -404,17 +471,19 @@ pub(crate) fn discover_files_with_stamps(
                 }
                 Err(err) => {
                     warn!("file discovery error: {err}");
-                    collected
+                    let prefix = relative_error_prefix(ignore_error_path(&err), &root);
+                    let mut guard = collected
                         .lock()
-                        .expect("discovery collector mutex poisoned")
-                        .1 += 1;
+                        .expect("discovery collector mutex poisoned");
+                    guard.1 += 1;
+                    guard.2.push(prefix);
                 }
             }
             WalkState::Continue
         })
     });
     cancellation.check()?;
-    let (mut candidates, mut error_skipped) = collected
+    let (mut candidates, mut error_skipped, mut error_prefixes) = collected
         .into_inner()
         .expect("discovery collector mutex poisoned");
     candidates.sort();
@@ -431,7 +500,7 @@ pub(crate) fn discover_files_with_stamps(
             cancellation.check()?;
             #[cfg(test)]
             let before = BINARY_SNIFFS.with(|count| count.get());
-            let outcome = discover_file(path, &root, &root_dir, config, known_stamps);
+            let outcome = discover_file(path, &root, &root_dir, config, &known_stamp);
             #[cfg(test)]
             sniffs.fetch_add(
                 BINARY_SNIFFS.with(|count| count.get()) - before,
@@ -455,18 +524,26 @@ pub(crate) fn discover_files_with_stamps(
             DiscoveryOutcome::File(file) => files.push(file),
             DiscoveryOutcome::Binary => binary_skipped += 1,
             DiscoveryOutcome::Large(path, size) => large_skipped_paths.push((path, size)),
-            DiscoveryOutcome::Error => error_skipped += 1,
+            DiscoveryOutcome::Error(rel_path) => {
+                error_skipped += 1;
+                #[cfg(windows)]
+                let rel_path = rel_path.replace('\\', "/");
+                error_prefixes.push(rel_path);
+            }
             DiscoveryOutcome::Skipped => {}
         }
     }
     // Sort for deterministic output (including lossily decoded path names).
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    error_prefixes.sort();
+    error_prefixes.dedup();
     Ok(DiscoveryResult {
         files,
         binary_skipped,
         large_skipped: large_skipped_paths.len(),
         large_skipped_paths,
         error_skipped,
+        error_prefixes,
         root_dir,
     })
 }
@@ -475,17 +552,20 @@ enum DiscoveryOutcome {
     File(DiscoveredFile),
     Binary,
     Large(String, u64),
-    Error,
+    Error(String),
     Skipped,
 }
 
-fn discover_file(
+fn discover_file<'a, F>(
     path: &Path,
     root: &Path,
     root_dir: &Dir,
     config: &IndexingConfig,
-    known_stamps: Option<&HashMap<String, String>>,
-) -> DiscoveryOutcome {
+    known_stamp: &F,
+) -> DiscoveryOutcome
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
     // Sphinx include fragments are inlined into parent RST documents,
     // so indexing them separately duplicates content by default.
     if !config.no_default_excludes && is_rst_include_fragment(path) {
@@ -499,7 +579,7 @@ fn discover_file(
     };
 
     #[cfg(unix)]
-    if let Some(known) = known_stamps.and_then(|stamps| stamps.get(&relative_path))
+    if let Some(known) = known_stamp(&relative_path)
         && let Ok(metadata) = root_dir.symlink_metadata(Path::new(&relative_path))
         && let Some(stamp) = crate::indexing::file_stamp::from_metadata(&metadata)
         && stamp.value() == known
@@ -511,6 +591,7 @@ fn discover_file(
             absolute_path: path.to_path_buf(),
             relative_path,
             size: metadata.len(),
+            stamp_matched: true,
         });
     }
 
@@ -521,14 +602,14 @@ fn discover_file(
         Ok(file) => file,
         Err(err) => {
             warn!("cannot open {}: {err}", path.display());
-            return DiscoveryOutcome::Error;
+            return DiscoveryOutcome::Error(relative_path);
         }
     };
     let size = match file.metadata() {
         Ok(metadata) => metadata.len(),
         Err(err) => {
             warn!("cannot read metadata for {}: {err}", path.display());
-            return DiscoveryOutcome::Error;
+            return DiscoveryOutcome::Error(relative_path);
         }
     };
 
@@ -556,18 +637,16 @@ fn discover_file(
 
     // Skip binary files by content detection (read first 8KB).
     #[cfg(windows)]
-    let known_text = known_stamps
-        .and_then(|stamps| stamps.get(&relative_path))
-        .is_some_and(|known| {
-            crate::indexing::file_stamp::from_handle(&file)
-                .ok()
-                .flatten()
-                .is_some_and(|stamp| stamp.value() == known)
-        });
+    let known_text = known_stamp(&relative_path).is_some_and(|known| {
+        crate::indexing::file_stamp::from_handle(&file)
+            .ok()
+            .flatten()
+            .is_some_and(|stamp| stamp.value() == known)
+    });
     #[cfg(not(windows))]
     let known_text = false;
     #[cfg(not(any(unix, windows)))]
-    let _ = known_stamps;
+    let _ = known_stamp;
     if !known_text {
         match is_binary_file(&mut file) {
             Ok(true) => {
@@ -580,7 +659,7 @@ fn discover_file(
                     "cannot read file for binary check: {} — {err}",
                     path.display()
                 );
-                return DiscoveryOutcome::Error;
+                return DiscoveryOutcome::Error(relative_path);
             }
         }
     }
@@ -589,6 +668,7 @@ fn discover_file(
         absolute_path: path.to_path_buf(),
         relative_path,
         size,
+        stamp_matched: known_text,
     })
 }
 
